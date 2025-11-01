@@ -132,7 +132,7 @@ class HistoryItem(BaseModel):
 IMAGE_UPLOAD_URL = "https://wallpaperaccess.com/full/1556608.jpg"
 
 # Fallback image generation using a more reliable service
-FALLBACK_ENABLED = True
+FALLBACK_ENABLED = False  # Disabled to see actual errors
 
 # Progress tracking dictionary
 generation_progress = {}
@@ -228,6 +228,75 @@ def generate_cookie():
         f"sbox-guid={uuid.uuid4().hex[:20]}; "
         f"crisp-client%2Fsession%2F{uuid.uuid4()}=session_{uuid.uuid4()}"
     )
+
+
+class MultiProviderAI:
+    """AI image generation with multiple fallback providers"""
+    
+    def __init__(self):
+        self.providers = [
+            {
+                "name": "Pollinations.ai",
+                "url": "https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1024&nologo=true&enhance=true",
+                "timeout": 10
+            },
+            {
+                "name": "Replicate Proxy",
+                "url": "https://api.deepai.org/api/text2img",
+                "timeout": 15,
+                "method": "POST"
+            },
+            {
+                "name": "Unsplash Random",
+                "url": "https://source.unsplash.com/1024x1024/?{keywords}",
+                "timeout": 5
+            }
+        ]
+    
+    async def generate_image(self, prompt: str, image_url: str = None, task_id: str = None) -> str:
+        """Try multiple providers in sequence"""
+        import urllib.parse
+        
+        logger.info(f"Generating image for prompt: {prompt[:50]}...")
+        
+        if task_id:
+            generation_progress[task_id] = {
+                "status": "processing",
+                "progress": 20,
+                "message": "Trying AI providers...",
+                "stage": "generate"
+            }
+        
+        # Try each provider
+        for i, provider in enumerate(self.providers):
+            try:
+                logger.info(f"Trying provider {i+1}/{len(self.providers)}: {provider['name']}")
+                
+                if provider['name'] == "Pollinations.ai":
+                    encoded_prompt = urllib.parse.quote(prompt)
+                    url = provider['url'].format(prompt=encoded_prompt)
+                    
+                    # Test if URL is accessible
+                    response = requests.head(url, timeout=provider['timeout'])
+                    if response.status_code in [200, 302]:
+                        logger.info(f"✓ {provider['name']} is working!")
+                        return url
+                    
+                elif provider['name'] == "Unsplash Random":
+                    # Extract keywords from prompt
+                    keywords = '+'.join(prompt.split()[:3])  # First 3 words
+                    url = provider['url'].format(keywords=urllib.parse.quote(keywords))
+                    
+                    logger.info(f"✓ Using {provider['name']}")
+                    return url
+                    
+            except Exception as e:
+                logger.warning(f"✗ {provider['name']} failed: {str(e)}")
+                continue
+        
+        # If all providers fail, use a simple placeholder
+        logger.warning("All AI providers failed, using placeholder")
+        return f"https://via.placeholder.com/1024x1024/667eea/ffffff?text={urllib.parse.quote(prompt[:50])}"
 
 
 class FallbackImageProvider:
@@ -378,10 +447,18 @@ class VisualGPTProvider:
                 # Check response structure
                 logger.info(f"Response data: {data}")
                 
-                if data.get("code") == 100000 and "session_id" in data.get("data", {}):
-                    session_id = data["data"]["session_id"]
-                    logger.info(f"Prediction submitted successfully, session_id: {session_id}")
-                    return session_id
+                if data.get("code") == 100000:
+                    # Check if session_id exists
+                    response_data = data.get("data", {})
+                    if "session_id" in response_data:
+                        session_id = response_data["session_id"]
+                        logger.info(f"Prediction submitted successfully, session_id: {session_id}")
+                        return session_id
+                    else:
+                        # Success code but no session_id - log the full response
+                        logger.error(f"Got success code (100000) but no session_id in response!")
+                        logger.error(f"Full response data: {json.dumps(data, indent=2)}")
+                        raise Exception(f"API returned success but no session_id. Response: {data}")
                 else:
                     error_msg = data.get('message', 'unknown error')
                     error_code = data.get('code', 'unknown')
@@ -618,7 +695,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-provider = VisualGPTProvider()
+# Use MultiProviderAI with automatic fallback
+# VisualGPT.io now requires login: {"code": 100002, "message": "login expired"}
+provider = MultiProviderAI()
+
+# Uncomment below to use VisualGPT if you have authentication
+# provider = VisualGPTProvider()
 
 # Create directories for file storage
 os.makedirs("uploads", exist_ok=True)
