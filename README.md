@@ -72,6 +72,17 @@ python app.py
 python main.py
 ```
 
+### Option 3: API Server with Authentication (Recommended for Remote Access)
+```bash
+# Quick setup with API key authentication
+python setup_api.py
+
+# Then start the server
+python main.py
+```
+
+See [API_SETUP_GUIDE.md](API_SETUP_GUIDE.md) for detailed instructions on setting up remote access with API keys.
+
 ## 📖 Usage
 
 ### Console Application
@@ -92,9 +103,16 @@ Access the settings menu to configure:
 
 ### API Server
 Start the FastAPI server with `python main.py` and access:
-- **POST /v1/image/generations** - Generate images
+- **POST /v1/image/generations** - Generate images (requires API key if auth enabled)
 - **GET /health** - Health check
 - **GET /docs** - Interactive API documentation
+- **GET /web** - Web interface
+
+#### API Key Authentication
+For remote access and security:
+1. Run `python setup_api.py` to configure API keys
+2. Use the `X-API-Key` header in all requests
+3. Manage keys via admin endpoints (see [API_SETUP_GUIDE.md](API_SETUP_GUIDE.md))
 
 ## 📁 File Structure
 

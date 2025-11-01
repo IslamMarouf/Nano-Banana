@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, Depends
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 from typing import Optional, List
 import requests
@@ -11,6 +12,8 @@ import logging
 import io
 import os
 import json
+import secrets
+import hashlib
 
 # Configure logging with timestamps and structured format
 logging.basicConfig(
@@ -19,6 +22,64 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+# --- API Key Configuration ---
+API_KEYS_FILE = "api_keys.json"
+API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+# Load or create API keys storage
+def load_api_keys():
+    """Load API keys from file"""
+    if os.path.exists(API_KEYS_FILE):
+        try:
+            with open(API_KEYS_FILE, 'r') as f:
+                return json.load(f)
+        except:
+            return {"keys": {}, "enabled": False}
+    return {"keys": {}, "enabled": False}
+
+def save_api_keys(data):
+    """Save API keys to file"""
+    with open(API_KEYS_FILE, 'w') as f:
+        json.dump(data, f, indent=2)
+
+def generate_api_key():
+    """Generate a new API key"""
+    return f"nb_{secrets.token_urlsafe(32)}"
+
+def hash_api_key(api_key: str):
+    """Hash an API key for storage"""
+    return hashlib.sha256(api_key.encode()).hexdigest()
+
+# Global API keys storage
+api_keys_data = load_api_keys()
+
+async def verify_api_key(api_key: str = Depends(API_KEY_HEADER)):
+    """Verify API key if authentication is enabled"""
+    # If API key authentication is disabled, allow all requests
+    if not api_keys_data.get("enabled", False):
+        return True
+    
+    # If no API key provided and auth is required
+    if not api_key:
+        raise HTTPException(
+            status_code=401,
+            detail="API key required. Include X-API-Key header with your request."
+        )
+    
+    # Verify the API key
+    hashed_key = hash_api_key(api_key)
+    if hashed_key not in api_keys_data.get("keys", {}):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid API key"
+        )
+    
+    # Update last used timestamp
+    api_keys_data["keys"][hashed_key]["last_used"] = int(time.time())
+    save_api_keys(api_keys_data)
+    
+    return True
 
 
 # --- Models ---
@@ -570,7 +631,7 @@ os.makedirs("cache", exist_ok=True)
          summary="Generate Image",
          description="Generate an image based on a text prompt and upload it to uguu.se. Optionally provide a starting image URL for editing.",
          response_description="Returns the uploaded image URL from uguu.se")
-async def create_image(request: ImageGenerationRequest):
+async def create_image(request: ImageGenerationRequest, authenticated: bool = Depends(verify_api_key)):
     """Generate an image based on a text prompt and upload to uguu.se.
     
     - **prompt**: The text description of the image you want to generate
@@ -1006,8 +1067,122 @@ async def update_statistics(success: bool = True):
         logger.error(f"Error updating stats: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to update stats: {str(e)}")
 
+# --- API Key Management Endpoints ---
+@app.post("/v1/admin/api-keys/generate", summary="Generate API Key", description="Generate a new API key (Admin only)")
+async def generate_new_api_key(name: str, admin_password: str = Header(..., alias="X-Admin-Password")):
+    """Generate a new API key. Requires admin password."""
+    # Simple admin password check (you should change this!)
+    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change_me_please_123")
+    
+    if admin_password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=403, detail="Invalid admin password")
+    
+    # Generate new API key
+    new_key = generate_api_key()
+    hashed_key = hash_api_key(new_key)
+    
+    # Store the key
+    api_keys_data["keys"][hashed_key] = {
+        "name": name,
+        "created": int(time.time()),
+        "last_used": None,
+        "usage_count": 0
+    }
+    save_api_keys(api_keys_data)
+    
+    logger.info(f"Generated new API key: {name}")
+    
+    return {
+        "success": True,
+        "api_key": new_key,
+        "name": name,
+        "message": "Save this API key securely. It won't be shown again!",
+        "usage": "Include this key in the X-API-Key header for all requests"
+    }
+
+@app.get("/v1/admin/api-keys/list", summary="List API Keys", description="List all API keys (Admin only)")
+async def list_api_keys(admin_password: str = Header(..., alias="X-Admin-Password")):
+    """List all API keys (without revealing the actual keys). Requires admin password."""
+    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change_me_please_123")
+    
+    if admin_password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=403, detail="Invalid admin password")
+    
+    # Return key info without the actual keys
+    keys_info = []
+    for hashed_key, info in api_keys_data.get("keys", {}).items():
+        keys_info.append({
+            "name": info.get("name"),
+            "created": info.get("created"),
+            "last_used": info.get("last_used"),
+            "usage_count": info.get("usage_count", 0),
+            "key_hash": hashed_key[:16] + "..."  # Show partial hash for identification
+        })
+    
+    return {
+        "enabled": api_keys_data.get("enabled", False),
+        "total_keys": len(keys_info),
+        "keys": keys_info
+    }
+
+@app.post("/v1/admin/api-keys/toggle", summary="Toggle API Key Auth", description="Enable/disable API key authentication (Admin only)")
+async def toggle_api_key_auth(enabled: bool, admin_password: str = Header(..., alias="X-Admin-Password")):
+    """Enable or disable API key authentication. Requires admin password."""
+    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change_me_please_123")
+    
+    if admin_password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=403, detail="Invalid admin password")
+    
+    api_keys_data["enabled"] = enabled
+    save_api_keys(api_keys_data)
+    
+    logger.info(f"API key authentication {'enabled' if enabled else 'disabled'}")
+    
+    return {
+        "success": True,
+        "enabled": enabled,
+        "message": f"API key authentication is now {'enabled' if enabled else 'disabled'}"
+    }
+
+@app.delete("/v1/admin/api-keys/revoke", summary="Revoke API Key", description="Revoke an API key (Admin only)")
+async def revoke_api_key(key_hash_prefix: str, admin_password: str = Header(..., alias="X-Admin-Password")):
+    """Revoke an API key by its hash prefix. Requires admin password."""
+    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change_me_please_123")
+    
+    if admin_password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=403, detail="Invalid admin password")
+    
+    # Find and remove the key
+    for hashed_key in list(api_keys_data.get("keys", {}).keys()):
+        if hashed_key.startswith(key_hash_prefix):
+            key_info = api_keys_data["keys"].pop(hashed_key)
+            save_api_keys(api_keys_data)
+            logger.info(f"Revoked API key: {key_info.get('name')}")
+            return {
+                "success": True,
+                "message": f"API key '{key_info.get('name')}' has been revoked"
+            }
+    
+    raise HTTPException(status_code=404, detail="API key not found")
+
 if __name__ == "__main__":
     import uvicorn
-    logger.info("Starting Nano Banana Image Generation API server on port 10000")
-    logger.info("Web interface available at: http://127.0.0.1:10000/web")
-    uvicorn.run("main:app", host="127.0.0.1", port=10000, reload=True)
+    
+    # Get host and port from environment variables or use defaults
+    host = os.getenv("HOST", "0.0.0.0")  # 0.0.0.0 allows external connections
+    port = int(os.getenv("PORT", 10000))
+    
+    logger.info("=" * 80)
+    logger.info("🍌 Nano Banana Image Generation API Server")
+    logger.info("=" * 80)
+    logger.info(f"Server starting on: http://{host}:{port}")
+    logger.info(f"Web interface: http://{host}:{port}/web")
+    logger.info(f"API docs: http://{host}:{port}/docs")
+    logger.info(f"API endpoint: POST http://{host}:{port}/v1/image/generations")
+    logger.info("")
+    logger.info(f"API Key Auth: {'ENABLED' if api_keys_data.get('enabled', False) else 'DISABLED'}")
+    if api_keys_data.get('enabled', False):
+        logger.info(f"Total API Keys: {len(api_keys_data.get('keys', {}))}")
+    logger.info("=" * 80)
+    
+    uvicorn.run("main:app", host=host, port=port, reload=True)

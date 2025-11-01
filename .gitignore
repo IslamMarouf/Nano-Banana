@@ -15,3 +15,10 @@ __pycache__/
 config.json
 *.db
 *.sqlite
+api_keys.json
+generation_history.json
+generation_stats.json
+generated_image_url.txt
+YOUR_API_KEY.txt
+YOUR_API_KEYS_DEMO.txt
+.env
